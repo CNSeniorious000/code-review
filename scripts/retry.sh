@@ -68,7 +68,8 @@ if [[ $endpoint == graphql ]]; then
   fi
 elif [[ -n $method ]]; then
   # gh sends field flags as query parameters when GET is explicit.
-  if [[ ${method^^} == GET ]]; then writes=false; else writes=true; fi
+  # A macOS runner's bash is 3.2, which has no ${method^^}; a case pattern compares the spelling instead.
+  case $method in [Gg][Ee][Tt]) writes=false ;; *) writes=true ;; esac
 elif [[ $fields == true ]]; then
   writes=true
 fi

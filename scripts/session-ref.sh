@@ -68,11 +68,12 @@ cleanup=""
 build_tree() {
   local codir=$1 work=$2 tree=$2/tree LC_ALL=C
   local files=() file name
-  if [ -d "$codir/sessions" ]; then
-    find "$codir/sessions" -type f -print0 | LC_ALL=C sort -z > "$work/files"
+  if [ -e "$codir/sessions" ] || [ -L "$codir/sessions" ]; then
+    [ -d "$codir/sessions" ] && [ ! -L "$codir/sessions" ] || { echo "::error::Expected a directory at sessions" >&2; return 1; }
+    find "$codir/sessions" ! -type d -print0 | LC_ALL=C sort -z > "$work/files"
     while IFS= read -r -d '' file; do files+=("$file"); done < "$work/files"
   fi
-  for name in last-thread-id check-runs.jsonl; do [ ! -f "$codir/$name" ] || files+=("$codir/$name"); done
+  for name in last-thread-id check-runs.jsonl; do [ -e "$codir/$name" ] || [ -L "$codir/$name" ] && files+=("$codir/$name"); done
 
   [ "${#files[@]}" -gt 0 ] || { echo "::error::No session files to save"; return 1; }
   local entries=() rel hash path_hash size count limit=104857600
@@ -80,6 +81,14 @@ build_tree() {
   [ "$encryption" != true ] || limit=16777216
   for file in "${files[@]}"; do
     rel=${file#"$codir"/}
+    # A snapshot holds only the regular files Codex keeps. Storing a link would publish its target's
+    # bytes beside the conversation, and dropping one would lose history without a trace.
+    if [ ! -f "$file" ] || [ -L "$file" ]; then
+      # A path can contain line breaks. Keep it inside one Actions annotation.
+      rel=${rel//%/%25}; rel=${rel//$'\r'/%0D}; rel=${rel//$'\n'/%0A}
+      printf '::error::Refusing to snapshot a linked or special session file: %s\n' "$rel" >&2
+      return 1
+    fi
     path_hash=$(printf '%s' "$rel" | hash_stream)
     mkdir -p "$tree/chunks/$path_hash"
     # Sessions are append-only JSONL, so each line becomes its own blob; other files stay whole.

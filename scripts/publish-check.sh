@@ -46,7 +46,7 @@ fi
 if [ -n "$current" ] && ! jq -e -L "$GITHUB_ACTION_PATH/scripts" --arg sha "$current" 'include "summary"; reviewed($sha)' "$RUNNER_TEMP/review.json" > /dev/null; then
   echo "::warning::PR #$PR_NUMBER moved to $current after this review. A subsequent review run is needed for that head."
 fi
-jq -n -L "$GITHUB_ACTION_PATH/scripts" --arg sha "$HEAD_SHA" --arg tree "$tree" --argjson review "$(cat "$RUNNER_TEMP/review.json")" '
+payload=$(jq -n -L "$GITHUB_ACTION_PATH/scripts" --arg sha "$HEAD_SHA" --arg tree "$tree" --argjson review "$(cat "$RUNNER_TEMP/review.json")" '
 include "summary";
 ($review.commits[] | select(.sha == $sha)) as $commit | ($tree == $sha) as $here | {
 name: "code-review", head_sha: $sha, status: "completed",
@@ -56,4 +56,21 @@ output: {
   # Annotations and the PR summary describe the tree the review actually reached, which a CI autofix can move past this head.
   summary: (if $here then ($review | summary_line($commit.conclusion)) else commit_summary($commit.conclusion) end),
   annotations: (if $here then [$review.annotations[:50][] | {path, start_line: .line, end_line: .line, annotation_level: .level, message}] else [] end)
-}}' | bash "$GITHUB_ACTION_PATH/scripts/retry.sh" gh api repos/$GITHUB_REPOSITORY/check-runs/$CHECK_ID -X PATCH --input -
+}}')
+if ! printf '%s' "$payload" | bash "$GITHUB_ACTION_PATH/scripts/retry.sh" gh api repos/$GITHUB_REPOSITORY/check-runs/$CHECK_ID -X PATCH --input -; then
+  # A dropped reply can follow a successful write. A reused check may also hold an earlier verdict.
+  endpoint="repos/$GITHUB_REPOSITORY/check-runs/$CHECK_ID"
+  check=$(bash "$GITHUB_ACTION_PATH/scripts/retry.sh" gh api "$endpoint" </dev/null) || exit 1
+  printf '%s\n' "$payload" "$check" | jq -en '
+    def verdict: [.head_sha, .status, .conclusion, .output.title, .output.summary];
+    (input | verdict) == (input | verdict)' > /dev/null || exit 1
+  if jq -e '.output.annotations == []' <<< "$payload" > /dev/null; then exit 0; fi
+  # GitHub appends annotations across attempts. Read all pages on stdin so their size is independent of argv limits.
+  {
+    printf '%s\n' "$payload"
+    bash "$GITHUB_ACTION_PATH/scripts/retry.sh" gh api "$endpoint/annotations?per_page=100" --paginate </dev/null
+  } | jq -en '
+    def identity: [.path, .start_line, .end_line, .annotation_level, .message];
+    (input.output.annotations | map(identity)) as $want | [inputs[] | identity] as $have
+    | all($want | group_by(.)[]; . as $group | ([$have[] | select(. == $group[0])] | length) >= ($group | length))' > /dev/null || exit 1
+fi

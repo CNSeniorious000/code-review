@@ -675,6 +675,45 @@ esac
   }
 });
 
+test("a check run that took the verdict keeps it when its reply is lost", () => {
+  // After EOF, check the stored verdict because GitHub appends the annotations a second patch carries.
+  // Only the whole verdict counts as applied: another attempt can have completed the same check.
+  // Annotations are appended, so a reused check holds earlier findings and a count proves nothing.
+  const elsewhere = `{"path":"b.ts","start_line":2,"end_line":2,"annotation_level":"failure","message":"Elsewhere"}`;
+  const submitted = `tail -1 "$RUNNER_TEMP/patches.jsonl"`;
+  const annotations = `${submitted} | jq -c '.output.annotations'`;
+  const check = `${submitted} | jq -c 'del(.output.annotations)'`;
+  const cases: Record<string, { annotations: string; check: string; ok: boolean }> = {
+    taken: { annotations, check, ok: true },
+    earlier: { annotations: `printf '%s' '[${elsewhere}]'; ${annotations}`, check, ok: true },
+    large: { annotations: `jq -n '[range(100) | ${elsewhere} | .message = ("x" * 1500)]'; ${annotations}`, check, ok: true },
+    foreign: { annotations, check: `${check} | jq '.conclusion = "neutral"'`, ok: false },
+    staleSummary: { annotations, check: `${check} | jq '.output.summary = "Previous review"'`, ok: false },
+    sameCount: { annotations: `${annotations} | jq '.[0].path = "b.ts"'`, check, ok: false },
+    running: { annotations: `printf '%s' '[]'`, check: `${check} | jq '.status = "in_progress" | .conclusion = null'`, ok: false },
+  };
+  for (const [kind, reply] of Object.entries(cases)) {
+    const setup = fixture();
+    executable(setup.dir, "git", "#!/bin/sh\nprintf 'head\\n'\n");
+    executable(setup.dir, "sleep", "#!/bin/sh\nexit 0\n");
+    executable(setup.dir, "gh", `#!/bin/sh
+case "$*" in
+  *'/pulls/7 --jq .head.sha'*) printf 'head\\n' ;;
+  *'/check-runs/10 -X PATCH'*) jq -c . >> "$RUNNER_TEMP/patches.jsonl"; printf 'Patch "https://api.github.com/repos/owner/repo/check-runs/10": EOF\\n' >&2; exit 1 ;;
+  *'/check-runs/10/annotations'*) ${reply.annotations} ;;
+  *'/check-runs/10'*) ${reply.check} ;;
+  *) exit 1 ;;
+esac
+`);
+    writeFileSync(join(setup.dir, "review.json"), JSON.stringify({ summary: "Reviewed", commits: [{ sha: "head", conclusion: "success" }], annotations: [{ path: "a.ts", line: 1, level: "warning", message: "Check this" }] }));
+    const result = run("Publish check run", setup, { GH_TOKEN: "" });
+    expect([kind, result.exitCode]).toEqual([kind, reply.ok ? 0 : 1]);
+    const patches = readFileSync(join(setup.dir, "patches.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(patches).toHaveLength(1);
+    expect(patches[0].output.annotations).toEqual([{ path: "a.ts", start_line: 1, end_line: 1, annotation_level: "warning", message: "Check this" }]);
+  }
+});
+
 test("a hosted review closes its own check without publishing a verdict", () => {
   const setup = fixture();
   executable(setup.dir, "git", "#!/bin/sh\nprintf 'head\\n'\n");

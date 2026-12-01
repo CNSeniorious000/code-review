@@ -489,6 +489,19 @@ test("attempts 2 and 3 alternate slots and keep the last snapshot until its repl
   expect(lookup("11").id).toBe("18");
 });
 
+test("a fork ref that reports a commit but cannot be restored is treated as missing", () => {
+  const find = step("Find the session to fork");
+  expect(find.if).toContain("!steps.verify-fork-ref.outputs.restored");
+  expect(find.if).not.toContain("!steps.fork-ref-snapshot.outputs.commit");
+
+  const { setup } = sessionSnapshots(), fork = join(setup.dir, "fork");
+  // A failed copy out of ref staging can leave a directory that run-review.sh prefers over the legacy cache.
+  mkdirSync(fork);
+  writeFileSync(join(fork, "last-thread-id"), "partial-ref");
+  expect(run(find.name, setup, { GH_TOKEN: "token", FORK_KEY: "pr-6" }).exitCode).toBe(0);
+  expect(existsSync(fork)).toBe(false);
+});
+
 test("a fork retries the download only after the opener prunes its selected snapshot", () => {
   const { setup, lookup, cleanup, artifact, write, read } = sessionSnapshots();
   const find = "Find a replacement session to fork", restore = "Restore the replacement session to fork";

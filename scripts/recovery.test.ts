@@ -288,9 +288,100 @@ test("every publication precedes checkpointing and snapshot upload, while merge 
   expect(step("Checkpoint published review").if).not.toMatch(/always\(|failure\(/);
   expect(step("Save codex session").if).not.toMatch(/always\(|failure\(/);
   expect(step("Save codex session")["continue-on-error"]).toBe(true);
-  expect(step("Drop older session snapshots").if).toBe("steps.app-token.outputs.skip != 'true' && (steps.save-session.outputs.artifact-id)");
+  expect(step("Save the session snapshot to its ref")["continue-on-error"]).toBe(true);
+  const restored = step("Restore the session snapshot from its ref");
+  expect(step("Save the session snapshot to its ref").env.SESSION_REF_BASE).toBe(`\${{ steps.${restored.id}.outputs.commit }}`);
+  expect(index("Restore the session snapshot from its ref")).toBeLessThan(index("Run codex review"));
+  expect(index("Restore the session to fork from its ref")).toBeLessThan(index("Run codex review"));
+  expect(restored["continue-on-error"]).not.toBe(true);
+  expect(step("Restore the session to fork from its ref")["continue-on-error"]).toBe(true);
+  expect(index("Checkpoint published review")).toBeLessThan(index("Save the session snapshot to its ref"));
+  expect(index("Save the session snapshot to its ref")).toBeLessThan(index("Mark forked PRs ready"));
+  expect(index("Mark forked PRs ready")).toBeLessThan(index("Merge PR"));
+  expect(step("Drop older session snapshots").if).toBe("steps.app-token.outputs.skip != 'true' && (steps.storage.outputs.type == 'workflow-artifacts' && steps.save-session.outputs.artifact-id)");
   // A failed publication skips the snapshot, but earlier saved drafts can still be released.
   expect(step("Mark forked PRs ready").if).toBe("steps.app-token.outputs.skip != 'true' && (always())");
+});
+
+test("Git snapshot objects and encryption settings stay in storage steps, outside the agent environment", () => {
+  const transfers = ["Restore the session snapshot from its ref", "Restore the session to fork from its ref", "Save the session snapshot to its ref"];
+  for (const name of transfers) {
+    expect(step(name).env.SESSION_REF_CACHE).toBe("${{ steps.ref-snapshot.outputs.cache }}");
+    expect(step(name).env.BROKER).toBe("${{ inputs.broker }}");
+    expect(step(name).env.ENCRYPT_SNAPSHOTS).toBe("${{ steps.storage.outputs.encryption }}");
+  }
+  const gitSteps = [...transfers, "Find the session snapshot ref", "Find the session to fork in refs"];
+  for (const entry of steps) {
+    if (!transfers.includes(entry.name)) expect(entry.env?.SESSION_REF_CACHE).toBeUndefined();
+    if (!gitSteps.includes(entry.name)) expect(Object.keys(entry.env ?? {}).some(key => key.startsWith("SESSION_REF_"))).toBe(false);
+    // Step exports are the only way these storage settings could reach a later Codex process.
+    for (const line of (entry.run ?? "").split("\n")) {
+      if (line.includes("$GITHUB_ENV")) expect(line).not.toMatch(/SESSION_REF_|ENCRYPT_SNAPSHOTS|SNAPSHOT_KEY/);
+    }
+  }
+  for (const name of ["SESSION_REF_CACHE", "SESSION_REF_PREFIX", "SESSION_REF_BASE", "BROKER", "ENCRYPT_SNAPSHOTS"]) {
+    expect(step("Run codex review").env[name]).toBeUndefined();
+  }
+});
+
+test.each([
+  ["true", "public", true],
+  ["true", "unavailable", true],
+  ["false", "private", true],
+  ["false", "public", false],
+  ["false", "unavailable", false],
+])("Git saves recheck private visibility only for plaintext (encryption: %s, visibility: %s)", (encryption, visibility, saved) => {
+  const setup = fixture(), action = join(setup.dir, "action"), scripts = join(action, "scripts");
+  mkdirSync(scripts, { recursive: true });
+  cpSync(join(root, "scripts/require-private-session-repo.sh"), join(scripts, "require-private-session-repo.sh"));
+  executable(setup.dir, "gh", `#!/bin/sh
+echo checked >> "$RUNNER_TEMP/visibility-check"
+[ "$SESSION_TEST_VISIBILITY" != unavailable ] || exit 1
+printf '%s\\n' "$SESSION_TEST_VISIBILITY"
+`);
+  executable(scripts, "session-ref.sh", `#!/bin/sh
+[ "$*" = 'save pr-7' ] || exit 1
+[ "$SESSION_REF_CACHE" = "$RUNNER_TEMP/session-ref-cache" ] || exit 1
+[ "$SESSION_REF_BASE" = restored-commit ] || exit 1
+[ "$BROKER" = https://broker.example ] || exit 1
+printf 'commit=saved-commit\\n' >> "$GITHUB_OUTPUT"
+touch "$RUNNER_TEMP/saved"
+`);
+  const result = run("Save the session snapshot to its ref", setup, {
+    GITHUB_ACTION_PATH: action, ENCRYPT_SNAPSHOTS: encryption as string, SESSION_TEST_VISIBILITY: visibility as string,
+    SESSION_REF_CACHE: join(setup.dir, "session-ref-cache"), SESSION_REF_BASE: "restored-commit", BROKER: "https://broker.example",
+  });
+  expect(result.exitCode === 0).toBe(saved);
+  expect(existsSync(join(setup.dir, "saved"))).toBe(saved);
+  expect(existsSync(join(setup.dir, "visibility-check"))).toBe(encryption === "false");
+  expect(readFileSync(setup.env.GITHUB_ENV, "utf8")).toBe("");
+});
+
+test("final cache cleanup also runs after failure or skip and preserves the agent's session files", () => {
+  const setup = fixture(), callerDir = join(setup.dir, "session-ref-cache");
+  mkdirSync(callerDir);
+  writeFileSync(join(callerDir, "caller-file"), "keep");
+  expect(run("Drop the session ref cache", setup, { CACHE_DIR: "" }).exitCode).toBe(0);
+  expect(readFileSync(join(callerDir, "caller-file"), "utf8")).toBe("keep");
+
+  const scripts = join(setup.dir, "scripts");
+  mkdirSync(scripts);
+  executable(scripts, "session-ref.sh", '#!/bin/sh\n[ "$*" = "find pr-7" ]\n');
+  expect(run("Find the session snapshot ref", setup, { GITHUB_ACTION_PATH: setup.dir }).exitCode).toBe(0);
+  const cache = readFileSync(setup.env.GITHUB_OUTPUT, "utf8").trim().match(/^cache=(.+)$/)![1];
+  expect(dirname(cache)).toBe(setup.dir);
+  mkdirSync(join(cache, "objects"));
+  writeFileSync(join(cache, "objects", "blob"), "Git storage object");
+  writeFileSync(join(setup.dir, "sessions", "thread.jsonl"), '{"tool_output":"complete"}\n');
+  const cleanup = step("Drop the session ref cache");
+  expect(cleanup.if).toBe("always()");
+  expect(cleanup.env.CACHE_DIR).toBe("${{ steps.ref-snapshot.outputs.cache }}");
+  expect(steps.indexOf(cleanup)).toBe(steps.length - 1);
+  expect(run("Drop the session ref cache", setup, { SKIP: "true", CODEX_HOME: "", CACHE_DIR: cache }).exitCode).toBe(0);
+  expect(existsSync(cache)).toBe(false);
+  expect(readFileSync(join(setup.dir, "sessions", "thread.jsonl"), "utf8")).toBe('{"tool_output":"complete"}\n');
+  expect(run("Drop the session ref cache", setup, { CACHE_DIR: cache }).exitCode).toBe(0);
+  expect(readFileSync(join(callerDir, "caller-file"), "utf8")).toBe("keep");
 });
 
 function sessionSnapshots() {
@@ -434,7 +525,7 @@ test("a child only forks a downloaded session after it unpacks", () => {
   const setup = fixture(), decrypt = step("Extract the session to fork");
   const output = join(setup.dir, "github-output"), fork = join(setup.dir, "fork");
   const key = step("Run codex review").env.FORK_KEY;
-  expect(key).toBe(`\${{ ((steps.${decrypt.id}.outputs.restored == 'true' || steps.verify-fork.outputs.restored == 'true') && steps.check.outputs.fork-key) || '' }}`);
+  expect(key).toBe(`\${{ ((steps.${decrypt.id}.outputs.restored == 'true' || steps.verify-fork.outputs.restored == 'true' || steps.verify-fork-ref.outputs.restored == 'true') && steps.check.outputs.fork-key) || '' }}`);
   writeFileSync(output, "");
   mkdirSync(fork);
   writeFileSync(join(fork, "snapshot.bin"), "unreadable archive");
@@ -934,7 +1025,18 @@ test("a failed publication releases only drafts an earlier run left pending", ()
 test.each([
   ["", { SNAPSHOT_ID: "" }, false],
   ["forked-prs", { SNAPSHOT_ID: "27" }, true],
+  ["forked-prs", { SNAPSHOT_ID: "", SAVED_REF: "saved-commit", SESSION_STORAGE_TYPE: "git-refs" }, true],
+  ["forked-prs", { SNAPSHOT_ID: "", SAVED_REF: "", SESSION_STORAGE_TYPE: "git-refs" }, false],
+  ["forked-prs", { SNAPSHOT_ID: "", CACHE_HIT: "true" }, true],
+  ["forked-prs", { SNAPSHOT_ID: "", CACHE_HIT: "", SAVE_CACHE_OUTCOME: "success" }, false],
   ["sessions/.github-pending-drafts", { SNAPSHOT_ID: "" }, true],
+  ["forked-prs", { SNAPSHOT_ID: "", CACHE_HIT: "true", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/main" }, true],
+  ["forked-prs", { SNAPSHOT_ID: "", CACHE_HIT: "true", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/pull/7/merge" }, false],
+  ["sessions/.github-pending-drafts", { CACHE_HIT: "true", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/main" }, true],
+  ["sessions/.github-pending-drafts", { CACHE_HIT: "true", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/other" }, false],
+  ["sessions/.github-pending-drafts", { CACHE_HIT: "", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/main" }, false],
+  ["sessions/.github-pending-drafts", { RESTORED_CACHE_ON_RETRY: "true", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/other" }, false],
+  ["forked-prs", { RESTORED_CACHE_ON_RETRY: "true", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/main" }, false],
 ])("draft release accepts optional lists: %s", (file, extra, released) => {
   const setup = fixture(), url = "https://github.com/owner/repo/pull/8";
   if (file) writeFileSync(join(setup.dir, file), `${url}\n`);
@@ -948,6 +1050,18 @@ esac
 `);
   expect(run("Mark forked PRs ready", setup, extra as Record<string, string>).exitCode).toBe(0);
   expect(existsSync(join(setup.dir, "ready"))).toBe(released);
+});
+
+test("a merge-ref session cache leaves every draft pending", () => {
+  const setup = fixture(), url = "https://github.com/owner/repo/pull/8";
+  writeFileSync(join(setup.dir, "forked-prs"), `${url}\n`);
+  writeFileSync(join(setup.dir, "sessions/.github-pending-drafts"), `${url}\n`);
+  executable(setup.dir, "gh", "#!/bin/sh\nexit 1\n");
+  const result = run("Mark forked PRs ready", setup, { SESSION_STORAGE_TYPE: "github-actions-cache", CACHE_HIT: "true", GITHUB_REF: "refs/pull/7/merge" });
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout.toString()).toContain("cannot be restored by another pull request");
+  expect(existsSync(join(setup.dir, "ready"))).toBe(false);
+  expect(readFileSync(join(setup.dir, "sessions/.github-pending-drafts"), "utf8")).toBe(`${url}\n`);
 });
 
 test("new draft handoffs preserve pending drafts restored from the session", () => {
@@ -976,7 +1090,8 @@ test("a consumed retry still releases its cached pending drafts", () => {
   writeFileSync(join(setup.dir, "sessions/.github-pending-drafts"), "https://github.com/owner/repo/pull/8\n");
   expect(gate(setup)).toContain("SKIP=true");
   expect(step("Mark forked PRs ready").if).toBe("steps.app-token.outputs.skip != 'true' && (always())");
-  expect(run("Mark forked PRs ready", setup, { SKIP: "true", SNAPSHOT_ID: "" }).exitCode).toBe(0);
+  expect(run("Mark forked PRs ready", setup, { SKIP: "true", SESSION_STORAGE_TYPE: "github-actions-cache",
+    GITHUB_REF: "refs/heads/main", RESTORED_CACHE_ON_RETRY: "true", CACHE_HIT: "", SNAPSHOT_ID: "" }).exitCode).toBe(0);
   expect(readFileSync(join(setup.dir, "ready"), "utf8")).toBe("https://github.com/owner/repo/pull/8\n");
 });
 

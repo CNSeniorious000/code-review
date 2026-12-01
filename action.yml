@@ -23,7 +23,7 @@ inputs:
     description: Service that exchanges the job's OIDC token for an installation token of the App and relays webhooks.
     default: https://cf-webhook-sse-poc.admin-c9f.workers.dev
   encrypt-snapshots:
-    description: Encrypt session and debug artifacts with a key the broker derives for this repository; requires a broker that serves `/snapshot-key`. Off, anyone who can read the repository can download them.
+    description: Encrypt session snapshots in artifacts or git refs, and debug artifacts, with a key the broker derives for this repository; requires a broker that serves `/snapshot-key`. Off, anyone who can read the repository can download them.
     default: "false"
   shared-uv-cache:
     description: Share uv's download cache with every job on this runner. Only enable where every job that can write the cache is trusted with this review's credential.
@@ -35,6 +35,16 @@ inputs:
     default: "1"
   session-key:
     description: Codex session this review continues; one per PR, or per branch for pushes, by default.
+  session-data-storage:
+    description: >-
+      Where session snapshots live: `workflow-artifacts` (default) keeps Actions artifacts,
+      `git-refs` appends them to `refs/<prefix>/<hash>`, and `github-actions-cache` uses the per-repository Actions cache.
+    default: workflow-artifacts
+  session-data-storage-prefix:
+    description: >-
+      Optional prefix for the selected backend. Defaults are `agent-session` for artifacts, `agent-sessions` for git refs,
+      and `code-review` for the Actions cache. See the README for each backend's naming and validation rules.
+    default: ""
   service-tier:
     description: Provider service tier for reviews, such as `ultrafast` where the model advertises it; `default` or empty sends none.
   setup:
@@ -83,6 +93,17 @@ runs:
             until interval=$(bash "$GITHUB_ACTION_PATH/scripts/retry.sh" bash -c 'refill > /dev/null && printf %s "$interval"' < /dev/null); do sleep 30; done
           done ) >> "$RUNNER_TEMP/token.err" 2>&1 &
         echo "TOKEN_PID=$!" >> "$GITHUB_ENV"
+
+    - name: Read session data storage
+      id: storage
+      if: steps.app-token.outputs.skip != 'true'
+      shell: bash
+      env:
+        SESSION_DATA_STORAGE: ${{ inputs.session-data-storage }}
+        SESSION_DATA_STORAGE_PREFIX: ${{ inputs.session-data-storage-prefix }}
+        ENCRYPT_SNAPSHOTS: ${{ inputs.encrypt-snapshots }}
+        GH_CONFIG_DIR: ${{ runner.temp }}/gh
+      run: bash "$GITHUB_ACTION_PATH/scripts/session-storage.sh"
 
     - name: Resolve the review target
       if: steps.app-token.outputs.skip != 'true'
@@ -177,12 +198,66 @@ runs:
       with:
         bun-version: ${{ inputs.bun-version }}
 
+    - name: Find the session snapshot ref
+      id: ref-snapshot
+      if: steps.app-token.outputs.skip != 'true' && (steps.storage.outputs.type == 'git-refs' && env.SKIP != 'true')
+      shell: bash
+      env:
+        SESSION_REF_PREFIX: ${{ steps.storage.outputs.prefix }}
+        GH_CONFIG_DIR: ${{ runner.temp }}/gh
+      run: |
+        if cache=$(mktemp -d "${RUNNER_TEMP:?}/session-ref-cache.XXXXXX"); then
+          printf 'cache=%s\n' "$cache" >> "$GITHUB_OUTPUT"
+        fi
+        bash "$GITHUB_ACTION_PATH/scripts/session-ref.sh" find "$SESSION_KEY"
+
+    - name: Restore the session snapshot from its ref
+      id: restore-session-ref
+      if: steps.app-token.outputs.skip != 'true' && (steps.ref-snapshot.outputs.commit)
+      shell: bash
+      env:
+        SESSION_REF_PREFIX: ${{ steps.storage.outputs.prefix }}
+        SESSION_REF_CACHE: ${{ steps.ref-snapshot.outputs.cache }}
+        BROKER: ${{ inputs.broker }}
+        ENCRYPT_SNAPSHOTS: ${{ steps.storage.outputs.encryption }}
+        GH_CONFIG_DIR: ${{ runner.temp }}/gh
+      run: bash "$GITHUB_ACTION_PATH/scripts/session-ref.sh" restore "$SESSION_KEY" "$CODEX_HOME"
+
+    - name: Check session cache access
+      if: steps.app-token.outputs.skip != 'true' && (steps.storage.outputs.type == 'github-actions-cache' && env.SKIP != 'true')
+      # The runner exposes the effective cache mode only to JavaScript and container actions.
+      uses: actions/github-script@v8
+      with:
+        script: |
+          const mode = process.env.ACTIONS_CACHE_MODE?.trim().toLowerCase();
+          if (["none", "read", "write-only"].includes(mode)) {
+            core.setFailed(`Session caches require cache-mode: write on the calling job. This job has cache-mode: ${mode}.`);
+          }
+
+    - name: Restore the selected session cache
+      id: selected-cache
+      if: steps.app-token.outputs.skip != 'true' && (steps.storage.outputs.type == 'github-actions-cache' && env.SKIP != 'true')
+      uses: actions/cache/restore@v6
+      with:
+        # Branch names may contain "-" but never ":", so the key's prefix matches only this session's snapshots.
+        path: |
+          ${{ env.CODEX_HOME }}/sessions
+          ${{ env.CODEX_HOME }}/last-thread-id
+          ${{ env.CODEX_HOME }}/check-runs.jsonl
+        # The old shell interpolation stripped the quotes around the configured model.
+        key: ${{ steps.storage.outputs.key_prefix }}-${{ env.MODEL_NAME }}-${{ env.SESSION_KEY }}:${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          ${{ steps.storage.outputs.key_prefix }}-${{ env.MODEL_NAME }}-${{ env.SESSION_KEY }}:
+          ${{ steps.storage.outputs.key_prefix }}-default-${{ env.SESSION_KEY }}:
+
     - name: Find codex session snapshot
       id: snapshot
-      if: steps.app-token.outputs.skip != 'true' && (env.SKIP != 'true')
+      # A missing ref or cache can still have a session saved as an artifact.
+      if: steps.app-token.outputs.skip != 'true' && (env.SKIP != 'true' && !steps.ref-snapshot.outputs.commit && (steps.storage.outputs.type == 'workflow-artifacts' || steps.ref-snapshot.outcome == 'success' || (steps.selected-cache.outcome == 'success' && !steps.selected-cache.outputs.cache-matched-key)))
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
+        SESSION_ARTIFACT_PREFIX: ${{ steps.storage.outputs.artifact_prefix }}
       run: bash "$GITHUB_ACTION_PATH/scripts/session-artifacts.sh" "$SESSION_KEY"
 
     - name: Restore codex session
@@ -203,7 +278,7 @@ runs:
 
     - name: Restore legacy session cache
       id: session-cache
-      if: steps.app-token.outputs.skip != 'true' && (steps.snapshot.outcome == 'success' && !steps.snapshot.outputs.id)
+      if: steps.app-token.outputs.skip != 'true' && (steps.storage.outputs.type != 'github-actions-cache' && steps.snapshot.outcome == 'success' && !steps.snapshot.outputs.id)
       uses: actions/cache/restore@v6
       with:
         # Branch names may contain "-" but never ":", so the key's prefix matches only this session's snapshots.
@@ -212,10 +287,10 @@ runs:
           ${{ env.CODEX_HOME }}/last-thread-id
           ${{ env.CODEX_HOME }}/check-runs.jsonl
         # The old shell interpolation stripped the quotes around the configured model.
-        key: code-review-${{ env.MODEL_NAME }}-${{ env.SESSION_KEY }}:${{ github.run_id }}-${{ github.run_attempt }}
+        key: ${{ steps.storage.outputs.key_prefix }}-${{ env.MODEL_NAME }}-${{ env.SESSION_KEY }}:${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
-          code-review-${{ env.MODEL_NAME }}-${{ env.SESSION_KEY }}:
-          code-review-default-${{ env.SESSION_KEY }}:
+          ${{ steps.storage.outputs.key_prefix }}-${{ env.MODEL_NAME }}-${{ env.SESSION_KEY }}:
+          ${{ steps.storage.outputs.key_prefix }}-default-${{ env.SESSION_KEY }}:
 
     - name: Skip activity another review already handled
       if: steps.app-token.outputs.skip != 'true'
@@ -344,12 +419,64 @@ runs:
         bash "$GITHUB_ACTION_PATH/scripts/subscribe.sh" >> "$RUNNER_TEMP/sse.err" 2>&1 &
         echo "SSE_PID=$!" >> "$GITHUB_ENV"
 
+    - name: Find the session to fork in refs
+      id: fork-ref-snapshot
+      if: steps.app-token.outputs.skip != 'true' && (steps.storage.outputs.type == 'git-refs' && steps.check.outputs.fork-key && !steps.snapshot.outputs.id && !steps.ref-snapshot.outputs.commit && !steps.session-cache.outputs.cache-matched-key && env.SKIP != 'true')
+      shell: bash
+      env:
+        SESSION_REF_PREFIX: ${{ steps.storage.outputs.prefix }}
+        GH_CONFIG_DIR: ${{ runner.temp }}/gh
+        FORK_KEY: ${{ steps.check.outputs.fork-key }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/session-ref.sh" find "$FORK_KEY"
+
+    - name: Restore the session to fork from its ref
+      id: restore-fork-ref
+      if: steps.app-token.outputs.skip != 'true' && (steps.fork-ref-snapshot.outputs.commit)
+      continue-on-error: true
+      shell: bash
+      env:
+        SESSION_REF_PREFIX: ${{ steps.storage.outputs.prefix }}
+        SESSION_REF_CACHE: ${{ steps.ref-snapshot.outputs.cache }}
+        BROKER: ${{ inputs.broker }}
+        ENCRYPT_SNAPSHOTS: ${{ steps.storage.outputs.encryption }}
+        GH_CONFIG_DIR: ${{ runner.temp }}/gh
+        FORK_KEY: ${{ steps.check.outputs.fork-key }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/session-ref.sh" restore "$FORK_KEY" "$CODEX_HOME/fork"
+
+    - name: Verify the session to fork from its ref
+      id: verify-fork-ref
+      if: steps.app-token.outputs.skip != 'true' && (steps.restore-fork-ref.outcome == 'success')
+      shell: bash
+      run: |
+        if [ -d "$CODEX_HOME/fork/sessions" ] && [ -s "$CODEX_HOME/fork/last-thread-id" ]; then
+          echo "restored=true" >> "$GITHUB_OUTPUT"
+        else
+          rm -rf "$CODEX_HOME/fork"
+          echo "::warning::Could not restore the session to fork. This review starts without it."
+        fi
+
+    - name: Restore the selected cache to fork
+      id: selected-fork-cache
+      if: steps.app-token.outputs.skip != 'true' && (steps.storage.outputs.type == 'github-actions-cache' && steps.check.outputs.fork-key && !steps.snapshot.outputs.id && !steps.selected-cache.outputs.cache-matched-key && env.SKIP != 'true')
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ${{ runner.temp }}/code-review-homes/${{ github.repository }}/${{ steps.check.outputs.fork-key }}/sessions
+          ${{ runner.temp }}/code-review-homes/${{ github.repository }}/${{ steps.check.outputs.fork-key }}/last-thread-id
+          ${{ runner.temp }}/code-review-homes/${{ github.repository }}/${{ steps.check.outputs.fork-key }}/check-runs.jsonl
+        key: ${{ steps.storage.outputs.key_prefix }}-${{ env.MODEL_NAME }}-${{ steps.check.outputs.fork-key }}:${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          ${{ steps.storage.outputs.key_prefix }}-${{ env.MODEL_NAME }}-${{ steps.check.outputs.fork-key }}:
+          ${{ steps.storage.outputs.key_prefix }}-default-${{ steps.check.outputs.fork-key }}:
+
     - name: Find the session to fork
       id: fork-snapshot
-      if: steps.app-token.outputs.skip != 'true' && (steps.check.outputs.fork-key && !steps.snapshot.outputs.id && !steps.session-cache.outputs.cache-matched-key && env.SKIP != 'true')
+      # A missing parent ref or cache can still have a session saved as an artifact.
+      if: steps.app-token.outputs.skip != 'true' && (steps.check.outputs.fork-key && !steps.snapshot.outputs.id && !steps.session-cache.outputs.cache-matched-key && !steps.fork-ref-snapshot.outputs.commit && (steps.storage.outputs.type == 'workflow-artifacts' || steps.fork-ref-snapshot.outcome == 'success' || (steps.selected-fork-cache.outcome == 'success' && !steps.selected-fork-cache.outputs.cache-matched-key)) && env.SKIP != 'true')
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
+        SESSION_ARTIFACT_PREFIX: ${{ steps.storage.outputs.artifact_prefix }}
         FORK_KEY: ${{ steps.check.outputs.fork-key }}
       run: bash "$GITHUB_ACTION_PATH/scripts/session-artifacts.sh" "$FORK_KEY"
 
@@ -370,6 +497,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
+        SESSION_ARTIFACT_PREFIX: ${{ steps.storage.outputs.artifact_prefix }}
         FORK_KEY: ${{ steps.check.outputs.fork-key }}
         REPLACE_SNAPSHOT_ID: ${{ steps.fork-snapshot.outputs.id }}
       run: |
@@ -406,21 +534,21 @@ runs:
     # Paths are part of the cache version, so a legacy cache restores into the opening review's home.
     - name: Restore the legacy session to fork
       id: fork
-      if: steps.app-token.outputs.skip != 'true' && (steps.fork-snapshot.outcome == 'success' && !steps.fork-snapshot.outputs.id)
+      if: steps.app-token.outputs.skip != 'true' && (steps.storage.outputs.type != 'github-actions-cache' && steps.fork-snapshot.outcome == 'success' && !steps.fork-snapshot.outputs.id)
       uses: actions/cache/restore@v6
       with:
         path: |
           ${{ runner.temp }}/code-review-homes/${{ github.repository }}/${{ steps.check.outputs.fork-key }}/sessions
           ${{ runner.temp }}/code-review-homes/${{ github.repository }}/${{ steps.check.outputs.fork-key }}/last-thread-id
           ${{ runner.temp }}/code-review-homes/${{ github.repository }}/${{ steps.check.outputs.fork-key }}/check-runs.jsonl
-        key: code-review-${{ env.MODEL_NAME }}-${{ steps.check.outputs.fork-key }}:${{ github.run_id }}-${{ github.run_attempt }}
+        key: ${{ steps.storage.outputs.key_prefix }}-${{ env.MODEL_NAME }}-${{ steps.check.outputs.fork-key }}:${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
-          code-review-${{ env.MODEL_NAME }}-${{ steps.check.outputs.fork-key }}:
-          code-review-default-${{ steps.check.outputs.fork-key }}:
+          ${{ steps.storage.outputs.key_prefix }}-${{ env.MODEL_NAME }}-${{ steps.check.outputs.fork-key }}:
+          ${{ steps.storage.outputs.key_prefix }}-default-${{ steps.check.outputs.fork-key }}:
 
     - name: Verify the legacy session to fork
       id: verify-fork
-      if: steps.app-token.outputs.skip != 'true' && (steps.fork.outputs.cache-matched-key)
+      if: steps.app-token.outputs.skip != 'true' && (steps.fork.outputs.cache-matched-key || steps.selected-fork-cache.outputs.cache-matched-key)
       shell: bash
       env:
         FORK_KEY: ${{ steps.check.outputs.fork-key }}
@@ -524,7 +652,7 @@ runs:
         # Only the optional CI-name lookup uses this token; the reviewer keeps the App identity.
         REVIEW_ACTIONS_TOKEN: ${{ github.token }}
         # Without the empty-string fallback, a failed restore check sets FORK_KEY to "false", which run-review.sh treats as a session key.
-        FORK_KEY: ${{ ((steps.decrypt-fork.outputs.restored == 'true' || steps.verify-fork.outputs.restored == 'true') && steps.check.outputs.fork-key) || '' }}
+        FORK_KEY: ${{ ((steps.decrypt-fork.outputs.restored == 'true' || steps.verify-fork.outputs.restored == 'true' || steps.verify-fork-ref.outputs.restored == 'true') && steps.check.outputs.fork-key) || '' }}
         JOB_CHECK_RUN_ID: ${{ job.check_run_id }}
         TRIGGER_SENDER: ${{ github.event.sender.login || 'unknown' }}
         TRIGGER_TYPE: ${{ github.event.sender.type || 'unknown' }}
@@ -585,7 +713,7 @@ runs:
 
     - name: Archive codex session
       id: encrypt-session
-      if: steps.app-token.outputs.skip != 'true' && (env.SKIP != 'true' || env.RECORDED_SKIP == 'true')
+      if: steps.app-token.outputs.skip != 'true' && (steps.storage.outputs.type == 'workflow-artifacts' && (env.SKIP != 'true' || env.RECORDED_SKIP == 'true'))
       # Losing the key must not fail a review that is already published; the older snapshot stays restore-able.
       continue-on-error: true
       shell: bash
@@ -603,9 +731,28 @@ runs:
         bash "$GITHUB_ACTION_PATH/scripts/snapshot.sh" save "$RUNNER_TEMP/snapshot.bin" "$CODEX_HOME"
         printf 'retention-days=%s\n' "$retention_days" >> "$GITHUB_OUTPUT"
 
+    - name: Save the session snapshot to its ref
+      id: save-session-ref
+      if: steps.app-token.outputs.skip != 'true' && (steps.storage.outputs.type == 'git-refs' && (env.SKIP != 'true' || env.RECORDED_SKIP == 'true'))
+      # An append failure must not discard a completed review.
+      continue-on-error: true
+      shell: bash
+      env:
+        SESSION_REF_PREFIX: ${{ steps.storage.outputs.prefix }}
+        SESSION_REF_BASE: ${{ steps.restore-session-ref.outputs.commit }}
+        SESSION_REF_CACHE: ${{ steps.ref-snapshot.outputs.cache }}
+        BROKER: ${{ inputs.broker }}
+        ENCRYPT_SNAPSHOTS: ${{ steps.storage.outputs.encryption }}
+        GH_CONFIG_DIR: ${{ runner.temp }}/gh
+      run: |
+        if [ "$ENCRYPT_SNAPSHOTS" != true ]; then
+          bash "$GITHUB_ACTION_PATH/scripts/require-private-session-repo.sh"
+        fi
+        bash "$GITHUB_ACTION_PATH/scripts/session-ref.sh" save "$SESSION_KEY"
+
     - name: Save codex session
       id: save-session
-      if: steps.app-token.outputs.skip != 'true' && (steps.encrypt-session.outcome == 'success')
+      if: steps.app-token.outputs.skip != 'true' && (steps.storage.outputs.type == 'workflow-artifacts' && steps.encrypt-session.outcome == 'success')
       # An upload failure must not discard a completed review.
       continue-on-error: true
       uses: actions/upload-artifact@v7
@@ -617,13 +764,53 @@ runs:
         path: ${{ runner.temp }}/snapshot.bin
         retention-days: ${{ steps.encrypt-session.outputs.retention-days }}
 
+    - name: Verify the repository before saving the session cache
+      id: private-cache-repo
+      if: steps.app-token.outputs.skip != 'true' && (steps.storage.outputs.type == 'github-actions-cache' && (env.SKIP != 'true' || env.RECORDED_SKIP == 'true'))
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_CONFIG_DIR: ${{ runner.temp }}/gh
+      run: |
+        bash "$GITHUB_ACTION_PATH/scripts/require-private-session-repo.sh"
+        if [ -s "$RUNNER_TEMP/forked-prs" ] || [ -s "$CODEX_HOME/sessions/.github-pending-drafts" ]; then
+          echo "handoff=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Save the session snapshot to the Actions cache
+      id: save-session-cache
+      if: steps.app-token.outputs.skip != 'true' && (steps.private-cache-repo.outcome == 'success')
+      # A cache failure must not discard a completed review; the next run simply uploads again.
+      continue-on-error: true
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ${{ env.CODEX_HOME }}/sessions
+          ${{ env.CODEX_HOME }}/last-thread-id
+          ${{ env.CODEX_HOME }}/check-runs.jsonl
+        key: ${{ steps.storage.outputs.key_prefix }}-${{ env.MODEL_NAME }}-${{ env.SESSION_KEY }}:${{ github.run_id }}-${{ github.run_attempt }}
+
+    - name: Verify the cached snapshot for draft handoffs
+      id: saved-cache
+      if: steps.app-token.outputs.skip != 'true' && (steps.save-session-cache.outcome == 'success' && steps.private-cache-repo.outputs.handoff == 'true')
+      continue-on-error: true
+      uses: actions/cache/restore@v6
+      with:
+        lookup-only: true
+        path: |
+          ${{ env.CODEX_HOME }}/sessions
+          ${{ env.CODEX_HOME }}/last-thread-id
+          ${{ env.CODEX_HOME }}/check-runs.jsonl
+        key: ${{ steps.storage.outputs.key_prefix }}-${{ env.MODEL_NAME }}-${{ env.SESSION_KEY }}:${{ github.run_id }}-${{ github.run_attempt }}
+
     - name: Drop older session snapshots
-      if: steps.app-token.outputs.skip != 'true' && (steps.save-session.outputs.artifact-id)
+      if: steps.app-token.outputs.skip != 'true' && (steps.storage.outputs.type == 'workflow-artifacts' && steps.save-session.outputs.artifact-id)
       continue-on-error: true
       shell: bash
       env:
         BROKER: ${{ inputs.broker }}
         GH_TOKEN: ${{ github.token }}
+        SESSION_ARTIFACT_PREFIX: ${{ steps.storage.outputs.artifact_prefix }}
         SNAPSHOT_ID: ${{ steps.save-session.outputs.artifact-id }}
       run: |
         older=$(bash "$GITHUB_ACTION_PATH/scripts/session-artifacts.sh" "$SESSION_KEY" "$SNAPSHOT_ID")
@@ -640,16 +827,36 @@ runs:
       env:
         GH_CONFIG_DIR: ${{ runner.temp }}/gh
         SNAPSHOT_ID: ${{ steps.save-session.outputs.artifact-id }}
+        SAVED_REF: ${{ steps.save-session-ref.outputs.commit }}
+        CACHE_HIT: ${{ steps.saved-cache.outputs.cache-hit }}
+        RESTORED_CACHE_ON_RETRY: ${{ env.SKIP == 'true' && env.RECORDED_SKIP != 'true' && steps.selected-cache.outputs.cache-matched-key != '' }}
+        SESSION_STORAGE_TYPE: ${{ steps.storage.outputs.type }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: |
         [ -n "$CODEX_HOME" ] || exit 0
         opened=$(if [ -f "$RUNNER_TEMP/forked-prs" ]; then cat "$RUNNER_TEMP/forked-prs"; fi) || exit 1
         restored=$(if [ -f "$CODEX_HOME/sessions/.github-pending-drafts" ]; then cat "$CODEX_HOME/sessions/.github-pending-drafts"; fi) || exit 1
         pending=$(printf '%s\n%s\n' "$opened" "$restored" | sed '/^$/d' | sort -u)
         [ -n "$pending" ] || exit 0
+        if [ "$SESSION_STORAGE_TYPE" = github-actions-cache ]; then
+          # Only the default branch is shared regardless of the child's base or trigger.
+          if [ -z "$DEFAULT_BRANCH" ] || [ "${GITHUB_REF:-}" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::warning::This session cache cannot be restored by another pull request reliably, so drafts stay draft. Use workflow-artifacts or git-refs for this handoff."
+            exit 0
+          fi
+          # A consumed retry already restored the snapshot containing its pending list.
+          if [ "$CACHE_HIT" != true ] && [ "$RESTORED_CACHE_ON_RETRY" != true ]; then
+            echo "::warning::The newly saved session cache could not be verified, so drafts stay draft."
+            exit 0
+          fi
+        fi
         # A draft this run opened can only fork the session it was written into; drafts an earlier run left pending were already waiting after a save.
         if [ -n "$(printf '%s' "$opened" | sed '/^$/d')" ]; then
           listed=false
-          [ -z "$SNAPSHOT_ID" ] || listed=$(GH_TOKEN=${{ github.token }} bash "$GITHUB_ACTION_PATH/scripts/retry.sh" gh api "repos/${{ github.repository }}/actions/artifacts/$SNAPSHOT_ID" --jq '.expired == false' </dev/null) || listed=false
+          # A successful ref push is the saved snapshot's own proof; append-only refs cannot expire.
+          if [ -n "$SAVED_REF" ] || [ "$CACHE_HIT" = true ]; then listed=true
+          else [ -z "$SNAPSHOT_ID" ] || listed=$(GH_TOKEN=${{ github.token }} bash "$GITHUB_ACTION_PATH/scripts/retry.sh" gh api "repos/${{ github.repository }}/actions/artifacts/$SNAPSHOT_ID" --jq '.expired == false' </dev/null) || listed=false
+          fi
           [ "$listed" = true ] || { echo "::warning::The session snapshot is unavailable, so drafts this run opened stay draft."; pending=$(comm -23 <(printf '%s\n' "$pending") <(printf '%s\n' "$opened" | sed '/^$/d' | sort -u)); [ -n "$pending" ] || exit 0; }
         fi
         left=
@@ -731,3 +938,12 @@ runs:
       run: |
         [ -n "$CODEX_HOME" ] || exit 0
         rm -rf "$CODEX_HOME/.tmp"
+
+    - name: Drop the session ref cache
+      if: always()
+      shell: bash
+      # Restore and save share objects only within this job; Codex never uses this repository.
+      env:
+        CACHE_DIR: ${{ steps.ref-snapshot.outputs.cache }}
+      run: |
+        if [ -n "$CACHE_DIR" ]; then rm -rf -- "$CACHE_DIR"; fi

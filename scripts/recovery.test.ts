@@ -1022,12 +1022,17 @@ esac
   expect(readFileSync(join(setup.dir, "ready"), "utf8")).toBe(`${base}/9\n`);
 });
 
-test("a failed publication releases only drafts an earlier run left pending", () => {
+test("a cache match counts for draft release on ordinary runs as well as retries", () => {
+  expect(step("Mark forked PRs ready").env.RESTORED_CACHE).toBe("${{ steps.selected-cache.outputs.cache-matched-key != '' }}");
+});
+
+test.each(["workflow-artifacts", "github-actions-cache"])("a failed publication releases only drafts an earlier run left pending (%s)", storage => {
   const setup = fixture();
   writeFileSync(join(setup.dir, "forked-prs"), "https://github.com/owner/repo/pull/8\n");
   writeFileSync(join(setup.dir, "sessions/.github-pending-drafts"), "https://github.com/owner/repo/pull/9\n");
   executable(setup.dir, "gh", '#!/bin/sh\ncase "$1 $2" in\n  "pr view") echo true ;;\n  "pr ready") echo "$3" >> "$RUNNER_TEMP/ready" ;;\n  *) exit 1 ;;\nesac\n');
-  const result = run("Mark forked PRs ready", setup, { SNAPSHOT_ID: "" });
+  const result = run("Mark forked PRs ready", setup, { SESSION_STORAGE_TYPE: storage, GITHUB_REF: "refs/heads/main",
+    RESTORED_CACHE: String(storage === "github-actions-cache"), CACHE_HIT: "", SNAPSHOT_ID: "" });
   expect(result.exitCode).toBe(0);
   expect(result.stdout.toString()).toContain("stay draft");
   expect(readFileSync(join(setup.dir, "ready"), "utf8")).toBe("https://github.com/owner/repo/pull/9\n");
@@ -1048,8 +1053,9 @@ test.each([
   ["sessions/.github-pending-drafts", { CACHE_HIT: "true", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/main" }, true],
   ["sessions/.github-pending-drafts", { CACHE_HIT: "true", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/other" }, false],
   ["sessions/.github-pending-drafts", { CACHE_HIT: "", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/main" }, false],
-  ["sessions/.github-pending-drafts", { RESTORED_CACHE_ON_RETRY: "true", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/other" }, false],
-  ["forked-prs", { RESTORED_CACHE_ON_RETRY: "true", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/main" }, false],
+  ["sessions/.github-pending-drafts", { CACHE_HIT: "", RESTORED_CACHE: "true", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/main" }, true],
+  ["sessions/.github-pending-drafts", { RESTORED_CACHE: "true", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/other" }, false],
+  ["forked-prs", { RESTORED_CACHE: "true", SESSION_STORAGE_TYPE: "github-actions-cache", GITHUB_REF: "refs/heads/main" }, false],
 ])("draft release accepts optional lists: %s", (file, extra, released) => {
   const setup = fixture(), url = "https://github.com/owner/repo/pull/8";
   if (file) writeFileSync(join(setup.dir, file), `${url}\n`);
@@ -1104,7 +1110,7 @@ test("a consumed retry still releases its cached pending drafts", () => {
   expect(gate(setup)).toContain("SKIP=true");
   expect(step("Mark forked PRs ready").if).toBe("steps.app-token.outputs.skip != 'true' && (always())");
   expect(run("Mark forked PRs ready", setup, { SKIP: "true", SESSION_STORAGE_TYPE: "github-actions-cache",
-    GITHUB_REF: "refs/heads/main", RESTORED_CACHE_ON_RETRY: "true", CACHE_HIT: "", SNAPSHOT_ID: "" }).exitCode).toBe(0);
+    GITHUB_REF: "refs/heads/main", RESTORED_CACHE: "true", CACHE_HIT: "", SNAPSHOT_ID: "" }).exitCode).toBe(0);
   expect(readFileSync(join(setup.dir, "ready"), "utf8")).toBe("https://github.com/owner/repo/pull/8\n");
 });
 

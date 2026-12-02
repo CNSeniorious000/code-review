@@ -281,11 +281,12 @@ test("failed hook output leaves activity replayable", () => {
 
 test("a tool round carries new activity before the verdict and leaves nothing for Stop", () => {
   const setup = fixture();
-  executable(setup.dir, "gh", "#!/bin/sh\ncat > /dev/null\n");
+  executable(setup.dir, "gh", '#!/bin/sh\ntouch "$RUNNER_TEMP/legacy-progress-call"\n');
   writeFileSync(join(setup.dir, "sse.jsonl"), frame("issue_comment", { action: "created", issue: { number: 7 }, comment: { body: "mid-turn" } }, "mid-turn"));
-  const pre = Bun.spawnSync(["bash", join(scripts, "review-hook.sh")], { env: setup.env, stdin: Buffer.from('{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'), timeout: 3000 });
+  const pre = Bun.spawnSync(["bash", join(scripts, "review-hook.sh")], { env: { ...setup.env, CHECK_ID: "10" }, stdin: Buffer.from('{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'), timeout: 3000 });
   expect(pre.exitCode).toBe(0);
   expect(pre.stdout.toString()).toBe("");
+  expect(existsSync(join(setup.dir, "legacy-progress-call"))).toBe(false);
   const round = Bun.spawnSync(["bash", join(scripts, "review-hook.sh")], { env: setup.env, stdin: Buffer.from('{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}'), timeout: 3000 });
   expect(round.exitCode).toBe(0);
   const payload = JSON.parse(round.stdout.toString());

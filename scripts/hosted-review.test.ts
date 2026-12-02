@@ -80,6 +80,7 @@ const verdict={conclusion:'success',summary:'',reactions:['+1'],commits,merge:mo
 await Bun.write(process.argv[process.argv.indexOf('--output-last-message')+1],JSON.stringify(verdict));
 await Bun.write(process.env.CODEX_HOME+'/auth.json',JSON.stringify({tokens:{refresh_token:'refreshed'}}));
 console.log(JSON.stringify({type:'thread.started',thread_id:'test-thread'}));
+console.log(JSON.stringify({type:'item.completed',item:{type:'command_execution',command:'git diff',aggregated_output:'test diff'}}));
 console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(verdict)}}));
 `);
   const event = join(temp, "event.json"), config = join(temp, "config.toml"), auth = join(temp, "auth.json");
@@ -172,7 +173,7 @@ test("relay removes recognized content exporters without deleting unrelated hook
   const commands = Object.values(installed.hooks).flatMap((entries: any) => entries.flatMap((entry: any) => entry.hooks.map((hook: any) => hook.command)));
   for (const command of retained) expect(commands).toContain(command);
   for (const command of removed) expect(commands).not.toContain(command);
-  expect(commands.filter((command: string) => command === `bash ${action}/scripts/review-hook.sh`)).toHaveLength(3);
+  expect(commands.filter((command: string) => command === `bash ${action}/scripts/review-hook.sh`)).toHaveLength(2);
   expect(commands.filter((command: string) => command.includes("review-trace.mjs"))).toHaveLength(2);
 });
 
@@ -204,6 +205,13 @@ test("shared setup supplies the App identity for commits and merges in linked wo
 test("hosted entry runs shared review, publishes at the exact head and returns refreshed credentials", () => {
   const setup=fixture(), result=setup.run();
   expect(result.exitCode).toBe(0);
+  const config = Bun.TOML.parse(readFileSync(join(setup.state, "config.toml"), "utf8")) as any;
+  expect(config.hooks.PreToolUse).toBeUndefined();
+  const checkWrites = readFileSync(join(setup.temp, "calls"), "utf8").trim().split("\n").map(line => JSON.parse(line) as string[])
+    .filter(args => args[1] === "repos/owner/repo/check-runs/10" && args.includes("PATCH"));
+  expect(checkWrites).toHaveLength(2);
+  expect(checkWrites[0]).toContain("output[title]=Review in progress…");
+  expect(checkWrites[1]).toContain("--input");
   expect(JSON.parse(readFileSync(join(setup.temp,"result.json"),"utf8"))).toMatchObject({status:"completed",headSha:setup.head,published:true});
   expect(JSON.parse(readFileSync(join(setup.temp,"reviews"),"utf8"))).toEqual({event:"APPROVE",commit_id:setup.head});
   expect(readFileSync(join(setup.state,"sessions/.github-published-head"),"utf8")).toBe(setup.head+"\n");
@@ -440,7 +448,7 @@ test("the optional hosted step index points into the combined process log", () =
   expect(times.every(value => Number.isSafeInteger(value) && value >= started && value <= finished)).toBe(true);
   expect(times).toEqual([...times].sort((a, b) => a - b));
   const review = rows.findIndex(([step]) => step === "review");
-  expect(log.subarray(offsets[review], offsets[review + 1]).length).toBeGreaterThan(1);
+  expect(log.subarray(offsets[review], offsets[review + 1]).toString()).toContain("git diff");
 });
 
 function runIndexed(setup: ReturnType<typeof fixture>, env = setup.env) {

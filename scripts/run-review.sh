@@ -76,7 +76,7 @@ if [ "$AGENT" = true ]; then
   CONTINUE=$(printf 'New GitHub activity on %s:\n%s\nContinue what you were doing in a fresh checkout at HEAD_SHA=%s (base=%s, action path=%s, runtime=%s). The trigger was %s from %s (%s). This run context supersedes older head, paths and trigger metadata; do not rely on earlier filesystem state or artifacts. Re-read the issue if the discussion moved on, finish the response, and reply there.' \
     "$SUBJECT" "$delivery" "$HEAD_SHA" "$BASE" "$GITHUB_ACTION_PATH" "$RUNTIME_INFO" "$GITHUB_EVENT_NAME" "$TRIGGER_SENDER" "$TRIGGER_TYPE")
 fi
-GITHUB_READ_EXAMPLES="For batched GitHub reads, see $GITHUB_ACTION_PATH/scripts/github-graphql.md."
+GITHUB_READ_EXAMPLES="GraphQL examples in $GITHUB_ACTION_PATH/scripts/github-graphql.md."
 fresh() {
   ${CODEX_RUNTIME:+"$CODEX_RUNTIME"} "$CODEX_BIN" exec --json --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust ${tier[@]+"${tier[@]}"} ${SCHEMA[@]+"${SCHEMA[@]}"} \
     "$OPEN $GITHUB_READ_EXAMPLES"

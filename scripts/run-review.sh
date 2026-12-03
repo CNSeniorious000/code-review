@@ -76,9 +76,10 @@ if [ "$AGENT" = true ]; then
   CONTINUE=$(printf 'New GitHub activity on %s:\n%s\nContinue what you were doing in a fresh checkout at HEAD_SHA=%s (base=%s, action path=%s, runtime=%s). The trigger was %s from %s (%s). This run context supersedes older head, paths and trigger metadata; do not rely on earlier filesystem state or artifacts. Re-read the issue if the discussion moved on, finish the response, and reply there.' \
     "$SUBJECT" "$delivery" "$HEAD_SHA" "$BASE" "$GITHUB_ACTION_PATH" "$RUNTIME_INFO" "$GITHUB_EVENT_NAME" "$TRIGGER_SENDER" "$TRIGGER_TYPE")
 fi
+GITHUB_READ_EXAMPLES="For batched GitHub reads, see $GITHUB_ACTION_PATH/scripts/github-graphql.md."
 fresh() {
   ${CODEX_RUNTIME:+"$CODEX_RUNTIME"} "$CODEX_BIN" exec --json --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust ${tier[@]+"${tier[@]}"} ${SCHEMA[@]+"${SCHEMA[@]}"} \
-    "$OPEN"
+    "$OPEN $GITHUB_READ_EXAMPLES"
 }
 codex_patches() { "$GITHUB_ACTION_PATH/scripts/review-bun.sh" "$GITHUB_ACTION_PATH/scripts/codex-patches.mjs" "$@"; }
 # One process owns stdout: the activity worker renders into a file and this multiplexer prints it between records.
@@ -131,11 +132,11 @@ if [ -n "$FORK_KEY" ]; then
     --output-last-message "$RUNNER_TEMP/review.json" \
     "$(cat "$CODEX_HOME/last-thread-id")" \
     "You opened PR #$PR_NUMBER to keep that fix out of the change you were reviewing; now review it as its own PR. The workspace is a fresh checkout of its head; do not rely on earlier filesystem state or artifacts. \
-     Run \`git diff $RANGE\`, inspect the changed files, and output the JSON review for PR #$PR_NUMBER. $INSTRUCTIONS"
+     Run \`git diff $RANGE\`, inspect the changed files, and output the JSON review for PR #$PR_NUMBER. $INSTRUCTIONS $GITHUB_READ_EXAMPLES"
 elif [ -s "$CODEX_HOME/last-thread-id" ]; then
   ${CODEX_RUNTIME:+"$CODEX_RUNTIME"} "$CODEX_BIN" exec -C "$PWD" resume --json --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust ${tier[@]+"${tier[@]}"} ${SCHEMA[@]+"${SCHEMA[@]}"} \
     "$(cat "$CODEX_HOME/last-thread-id")" \
-    "$CONTINUE"
+    "$CONTINUE $GITHUB_READ_EXAMPLES"
 else
   fresh
 fi

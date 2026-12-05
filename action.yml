@@ -348,14 +348,14 @@ runs:
         BEFORE: ${{ github.event.before }}
         GH_CONFIG_DIR: ${{ runner.temp }}/gh
       run: |
-        # A squash or rebase merge lands the reviewed PR head's own tree, so a matching tree means the push brings nothing new.
+        # A matching merged PR tree can reuse its head-bound PR verdict; the tip's commit check alone cannot cover it.
         base=$BEFORE
         [ ! -f "$CODEX_HOME/check-runs.jsonl" ] || base=$(jq -rs 'map(.sha) | last // env.BEFORE' "$CODEX_HOME/check-runs.jsonl" 2>/dev/null) || base=$BEFORE
         verdict=$(bash "$GITHUB_ACTION_PATH/scripts/covered-push.sh" "$base" "$HEAD_SHA") || exit 0
         # The pushed head keeps a check of its own, borrowing the verdict of the review that covered the same tree.
         conclusion=${verdict%% *} covered=${verdict#* }
-        title="Innocent commit"
-        [ "$conclusion" != failure ] || title="Blocking defect introduced here"
+        title="Merged PR approved"
+        [ "$conclusion" != failure ] || title="Changes requested on merged PR"
         bash "$GITHUB_ACTION_PATH/scripts/retry.sh" gh api repos/${{ github.repository }}/check-runs -f name=code-review -f head_sha=$HEAD_SHA \
           -f status=completed -f conclusion=$conclusion -f "output[title]=$title" \
           -f "output[summary]=This push lands the tree reviewed at $covered; that review's verdict stands." </dev/null > /dev/null

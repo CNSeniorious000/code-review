@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -1937,15 +1937,22 @@ test("injected command escaping covers the runner's leading whitespace", () => {
   }
 });
 
+const ghServer = { required: true, startup_timeout_sec: 30, env_vars: ["GH_CONFIG_DIR", "UV_CACHE_DIR", "UV_TOOL_DIR", "UV_PYTHON_INSTALL_DIR"] };
+
 test("codex is configured with the gh MCP server and the token config dir", () => {
-  const { env } = fixture();
+  const { dir, env } = fixture();
+  for (const tool of ["bash", "cat", "git"]) symlinkSync(Bun.which(tool)!, join(dir, tool));
+  symlinkSync(process.execPath, join(dir, "bun"));
   const region = step("Configure codex").run.match(/printf '%s\\n' "\$CODEX_CONFIG"[\s\S]*?\n' "\$CODEX_HOME\/config\.toml"\n/)![0];
   const run = (config: string) => {
-    const result = Bun.spawnSync(["bash", "-ec", region], { env: { ...env, CODEX_CONFIG: config, GITHUB_ACTION_PATH: root } });
+    const result = Bun.spawnSync([join(dir, "bash"), "-ec", region], { env: { ...env, PATH: dir, CODEX_CONFIG: config } });
     expect(result.exitCode).toBe(0);
     return Bun.TOML.parse(readFileSync(join(env.CODEX_HOME, "config.toml"), "utf8")) as any;
   };
-  expect(run('model = "m"\n').mcp_servers.gh).toEqual({ command: "uvx", args: ["gh-mcp"], required: true, startup_timeout_sec: 30, env_vars: ["GH_CONFIG_DIR", "UV_CACHE_DIR", "UV_TOOL_DIR", "UV_PYTHON_INSTALL_DIR"] });
+  expect(run('model = "m"\n').mcp_servers.gh).toEqual({ ...ghServer, command: "uvx", args: ["gh-mcp"] });
+  executable(dir, "gh-mcp", "#!/bin/sh\nexit 7\n");
+  const direct = { ...ghServer, command: join(dir, "gh-mcp") };
+  expect(run('model = "m"\n').mcp_servers.gh).toEqual(direct);
   // A supplied config that already names the server keeps its own definition instead of a duplicate table.
   expect(run('[mcp_servers.gh]\ncommand = "custom"\n').mcp_servers.gh).toEqual({ command: "custom" });
   expect(run('mcp_servers.gh = { command = "custom" }\n').mcp_servers.gh).toEqual({ command: "custom" });
@@ -1958,7 +1965,7 @@ test("codex is configured with the gh MCP server and the token config dir", () =
   for (const key of ["mcp_servers", "  mcp_servers", "\tmcp_servers", '"mcp_servers"', "'mcp_servers'", '"mcp_\\u0073ervers"']) {
     expect(run(`${key} = { other = { command = "x" } }\n`).mcp_servers).toEqual({ other: { command: "x" } });
   }
-  expect(run('[mcp_servers.other]\ncommand = "x"\n').mcp_servers).toEqual({ other: { command: "x" }, gh: { command: "uvx", args: ["gh-mcp"], required: true, startup_timeout_sec: 30, env_vars: ["GH_CONFIG_DIR", "UV_CACHE_DIR", "UV_TOOL_DIR", "UV_PYTHON_INSTALL_DIR"] } });
+  expect(run('[mcp_servers.other]\ncommand = "x"\n').mcp_servers).toEqual({ other: { command: "x" }, gh: direct });
 });
 
 test("the catalog input overrides TOML keys without changing other values", () => {
@@ -1972,7 +1979,7 @@ test("the catalog input overrides TOML keys without changing other values", () =
     expect(actual.model_catalog_json).toBe(join(env.CODEX_HOME, "models.json"));
     expect(actual.developer_instructions).toBe((Bun.TOML.parse(config) as any).developer_instructions);
     expect(actual.mcp_servers.other).toEqual({ command: "custom" });
-    expect(actual.mcp_servers.gh).toEqual({ command: "uvx", args: ["gh-mcp"], required: true, startup_timeout_sec: 30, env_vars: ["GH_CONFIG_DIR", "UV_CACHE_DIR", "UV_TOOL_DIR", "UV_PYTHON_INSTALL_DIR"] });
+    expect(actual.mcp_servers.gh).toMatchObject(ghServer);
     expect(actual.hooks.Stop[0].hooks[0].command).toBe(`bash ${root}/scripts/review-hook.sh`);
   }
 });

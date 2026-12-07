@@ -297,6 +297,32 @@ test("a tool round carries new activity before the verdict and leaves nothing fo
   expect(stop.stdout.toString()).toBe("");
 });
 
+test("the activity that started the run is not injected a second time", () => {
+  const setup = fixture();
+  writeFileSync(join(setup.dir, "codex.jsonl"), "");
+  // The prompt already names this delivery; the hook must leave it alone and hand over only what is new.
+  writeFileSync(join(setup.dir, "sse.jsonl"), frame("issue_comment", { action: "created", issue: { number: 7 }, comment: { body: "the trigger comment" } }, "trigger")
+    + frame("issue_comment", { action: "created", issue: { number: 7 }, comment: { body: "newer comment" } }, "later"));
+  const hook = Bun.spawnSync(["bash", join(scripts, "review-hook.sh")], { env: { ...setup.env, ACTIVITY_ID: "trigger" },
+    stdin: Buffer.from('{"hook_event_name":"UserPromptSubmit","prompt":"Continue reviewing PR #7"}'), timeout: 3000 });
+  expect(hook.exitCode).toBe(0);
+  const payload = JSON.parse(hook.stdout.toString());
+  expect(payload.hookSpecificOutput.additionalContext).toContain("newer comment");
+  expect(payload.hookSpecificOutput.additionalContext).not.toContain("the trigger comment");
+});
+
+test("the prompt carries queued activity before the first model call", () => {
+  const setup = fixture();
+  writeFileSync(join(setup.dir, "sse.jsonl"), frame("issue_comment", { action: "created", issue: { number: 7 }, comment: { body: "the trigger comment" } }, "trigger"));
+  const submitted = Bun.spawnSync(["bash", join(scripts, "review-hook.sh")], { env: setup.env,
+    stdin: Buffer.from('{"hook_event_name":"UserPromptSubmit","prompt":"Continue reviewing PR #7"}'), timeout: 3000 });
+  expect(submitted.exitCode).toBe(0);
+  const payload = JSON.parse(submitted.stdout.toString());
+  // The event that started the run reaches the model with the prompt, not only after its first tool call.
+  expect(payload.hookSpecificOutput.hookEventName).toBe("UserPromptSubmit");
+  expect(payload.hookSpecificOutput.additionalContext).toContain("the trigger comment");
+});
+
 test("a subagent tool round leaves shared activity for the main review", () => {
   const setup = fixture();
   writeFileSync(join(setup.dir, "sse.jsonl"), frame("issue_comment", { action: "created", issue: { number: 7 }, comment: { body: "parent-only" } }, "parent-only"));

@@ -3,7 +3,9 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { openTree, sealTree } from "./session-ref-crypto";
+import { openSnapshotBytes, sealSnapshotBytes } from "./snapshot-crypto";
 
 const digest = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const context = digest("model\0session-1");
@@ -54,7 +56,7 @@ test("encrypted refs restore only native session files with every original byte"
   const source = plainTree(data), encrypted = temp(), restored = temp();
   const original = files(source).map(path => [path, digest(readFileSync(join(source, path)))]);
   await sealTree(source, encrypted, context, key);
-  expect(JSON.parse(readFileSync(join(encrypted, "manifest.json"), "utf8"))).toEqual({ version: 3 });
+  expect(JSON.parse(readFileSync(join(encrypted, "manifest.json"), "utf8"))).toEqual({ version: 3, context, bind: expect.any(String) });
   for (const path of files(encrypted)) {
     expect(path === "manifest.json" || path === "manifest.bin" || /^chunks\/[a-f0-9]{64}\.bin$/.test(path)).toBe(true);
     const bytes = readFileSync(join(encrypted, path));
@@ -111,6 +113,73 @@ test("wrong repository key or session identity publishes no plaintext", async ()
     await expect(openTree(encrypted, target, identity, decryptKey)).rejects.toThrow("could not be decrypted");
     expect(files(target)).toEqual([]);
   }
+});
+
+test("a stripped, emptied or forged bind refuses to open", async () => {
+  for (const bind of [undefined, "", "00".repeat(32)]) {
+    const encrypted = temp(), target = temp();
+    await sealTree(plainTree({ "sessions/a.jsonl": ["secret\n"] }), encrypted, context, key);
+    const envelope = JSON.parse(readFileSync(join(encrypted, "manifest.json"), "utf8"));
+    writeFileSync(join(encrypted, "manifest.json"), JSON.stringify(bind === undefined ? { version: 3, context: envelope.context } : { version: 3, context: envelope.context, bind }));
+    await expect(openTree(encrypted, target, context, key)).rejects.toThrow("could not be decrypted");
+    expect(files(target)).toEqual([]);
+  }
+});
+
+test("a fork's snapshot refuses to open as its source session", async () => {
+  const child = digest("model\0session-2");
+  const parent = temp(), fork = temp();
+  await sealTree(plainTree({ "sessions/a.jsonl": ["inherited\n"] }), parent, context, key);
+  await sealTree(plainTree({ "sessions/a.jsonl": ["inherited\n", "child\n"] }), fork, child, key, parent, context);
+  const restored = temp();
+  await openTree(fork, restored, child, key);
+  expect(readFileSync(join(restored, "sessions/a.jsonl"), "utf8")).toBe("inherited\nchild\n");
+  // Both sessions share the lineage identity, so only the manifest's authenticated session keeps a
+  // stripped or source-stamped envelope from passing the fork off as its parent.
+  for (const envelope of [{ version: 3 }, JSON.parse(readFileSync(join(parent, "manifest.json"), "utf8"))]) {
+    const spoofed = temp(), target = temp();
+    cpSync(fork, spoofed, { recursive: true });
+    writeFileSync(join(spoofed, "manifest.json"), JSON.stringify(envelope));
+    await expect(openTree(spoofed, target, context, key)).rejects.toThrow("could not be decrypted");
+    expect(files(target)).toEqual([]);
+  }
+});
+
+test("an unreadable previous snapshot still seals a fresh one", async () => {
+  const previous = temp(), destination = temp();
+  await sealTree(plainTree({ "sessions/a.jsonl": ["parent\n"] }), previous, context, key);
+  writeFileSync(join(previous, "manifest.json"), JSON.stringify({ version: 3, context }));
+  await sealTree(plainTree({ "sessions/a.jsonl": ["child\n"] }), destination, digest("model\0session-2"), key, previous, context);
+  const restored = temp();
+  await openTree(destination, restored, digest("model\0session-2"), key);
+  expect(readFileSync(join(restored, "sessions/a.jsonl"), "utf8")).toBe("child\n");
+});
+
+test("a legacy sessionless manifest refuses a substituted lineage identity", async () => {
+  const child = digest("model\0session-2");
+  // A genuine pre-envelope snapshot: no session field, sealed under its own session's identity.
+  const legacy = temp();
+  await sealTree(plainTree({ "sessions/a.jsonl": ["legacy\n"] }), legacy, context, key);
+  const manifestAad = Buffer.from(`code-review-session-ref-v3\0${context}\0manifest`);
+  const manifest = JSON.parse(gunzipSync(await openSnapshotBytes(readFileSync(join(legacy, "manifest.bin")), key, manifestAad)).toString());
+  delete manifest.session;
+  writeFileSync(join(legacy, "manifest.bin"), await sealSnapshotBytes(gzipSync(JSON.stringify(manifest)), key, manifestAad));
+  writeFileSync(join(legacy, "manifest.json"), '{"version":3}\n');
+  const restored = temp();
+  await openTree(legacy, restored, context, key);
+  expect(readFileSync(join(restored, "sessions/a.jsonl"), "utf8")).toBe("legacy\n");
+  // A fork's real envelope binds this identity to the child session, so it must not dress the
+  // legacy tree up as the fork's session: the lineage identity no longer matches the session.
+  const fork = temp();
+  await sealTree(plainTree({ "sessions/a.jsonl": ["fork\n"] }), fork, child, key, legacy, context);
+  const forked = temp();
+  await openTree(fork, forked, child, key);
+  expect(readFileSync(join(forked, "sessions/a.jsonl"), "utf8")).toBe("fork\n");
+  const spoofed = temp(), target = temp();
+  cpSync(legacy, spoofed, { recursive: true });
+  writeFileSync(join(spoofed, "manifest.json"), readFileSync(join(fork, "manifest.json"), "utf8"));
+  await expect(openTree(spoofed, target, child, key)).rejects.toThrow("could not be decrypted");
+  expect(files(target)).toEqual([]);
 });
 
 test("manifest or chunk corruption leaves no partial session or receipts", async () => {
